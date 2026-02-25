@@ -1,0 +1,13 @@
+addr = ":8080"
+default_model = "xx"
+context_threshold = 0.8
+keep_recent_messages = 10
+max_react_rounds = 6
+
+[model_context_windows]
+"xx" = 128000
+
+[openai]
+base_url = "https://ark.cn-beijing.volces.com/api/v3"
+api_key = "xx"
+timeout_seconds = 90

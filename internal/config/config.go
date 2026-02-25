@@ -11,6 +11,7 @@ import (
 // Config is the runtime configuration.
 type Config struct {
 	Addr                string         `toml:"addr"`
+	SessionDBPath       string         `toml:"session_db_path"`
 	DefaultModel        string         `toml:"default_model"`
 	ModelContextWindows map[string]int `toml:"model_context_windows"`
 	ContextThreshold    float64        `toml:"context_threshold"`
@@ -77,6 +78,7 @@ func (c Config) OpenAITimeout() time.Duration {
 func defaultConfig() Config {
 	return Config{
 		Addr:                ":8080",
+		SessionDBPath:       "data/gogent.db",
 		DefaultModel:        "gpt-4o-mini",
 		ContextThreshold:    0.80,
 		KeepRecentMessages:  10,
@@ -107,6 +109,9 @@ func (c *Config) normalize() error {
 	}
 	if c.Addr == "" {
 		c.Addr = ":8080"
+	}
+	if c.SessionDBPath == "" {
+		c.SessionDBPath = "data/gogent.db"
 	}
 	if c.DefaultModel == "" {
 		c.DefaultModel = "gpt-4o-mini"

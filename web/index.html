@@ -3,55 +3,77 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>GoGent Agent Debug Console</title>
+  <title>GoGent Chat Console</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <div class="bg-grid"></div>
-  <main class="layout">
-    <section class="panel sessions-panel">
-      <header>
-        <h1>Sessions</h1>
-        <button id="new-session-btn" class="btn btn-primary">New</button>
-      </header>
-      <div class="model-row">
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">GoGent</div>
+      <button id="new-session-btn" class="btn btn-primary">+ New Chat</button>
+
+      <div class="model-box">
         <label for="model-input">Model</label>
         <input id="model-input" placeholder="gpt-4o-mini" />
       </div>
-      <ul id="session-list" class="session-list"></ul>
-    </section>
 
-    <section class="panel chat-panel">
-      <header>
-        <h2 id="active-session-title">Agent Stream</h2>
-        <span id="status-pill" class="pill">idle</span>
+      <ul id="session-list" class="session-list"></ul>
+
+      <details class="catalog-box">
+        <summary>Tools</summary>
+        <div id="tools-list" class="catalog-list"></div>
+      </details>
+      <details class="catalog-box">
+        <summary>Skills</summary>
+        <div id="skills-list" class="catalog-list"></div>
+      </details>
+    </aside>
+
+    <main class="chat-main">
+      <header class="chat-header">
+        <div>
+          <h1 id="active-session-title">New Chat</h1>
+          <p class="sub" id="session-subtitle">Ready</p>
+        </div>
+        <div class="header-actions">
+          <span id="token-usage-pill" class="pill">turn: - / - / - | session: -</span>
+          <span id="status-pill" class="pill">idle</span>
+          <button id="toggle-debug-btn" class="btn">Debug</button>
+        </div>
       </header>
-      <div id="events" class="events"></div>
-      <div class="composer">
-        <textarea id="message-input" rows="4" placeholder="输入你的问题..."></textarea>
-        <div class="composer-actions">
+
+      <section id="chat-messages" class="chat-messages"></section>
+
+      <footer class="composer">
+        <textarea id="message-input" rows="3" placeholder="输入消息，Enter 发送，Command + Enter 换行"></textarea>
+        <div class="composer-row">
+          <span class="hint">Enter 发送，Command + Enter 换行</span>
           <button id="send-btn" class="btn btn-primary">Send</button>
         </div>
-      </div>
-    </section>
+      </footer>
+    </main>
 
-    <section class="panel catalog-panel">
-      <header><h2>Catalog</h2></header>
-      <div class="catalog-block">
-        <h3>Tools</h3>
-        <div id="tools-list" class="catalog-list"></div>
-      </div>
-      <div class="catalog-block">
-        <h3>Skills</h3>
-        <div id="skills-list" class="catalog-list"></div>
-      </div>
-    </section>
-  </main>
+    <aside id="debug-panel" class="debug-panel">
+      <header>
+        <strong>Execution & Debug</strong>
+        <button id="clear-debug-btn" class="btn">Clear</button>
+      </header>
+      <div id="exec-board" class="exec-board"></div>
+      <div id="debug-events" class="debug-events"></div>
+    </aside>
+  </div>
 
-  <template id="event-line-template">
-    <article class="event-line">
-      <span class="event-tag"></span>
-      <pre class="event-content"></pre>
+  <template id="message-template">
+    <article class="message">
+      <div class="role"></div>
+      <div class="content"></div>
+    </article>
+  </template>
+
+  <template id="debug-line-template">
+    <article class="debug-line">
+      <span class="tag"></span>
+      <pre class="content"></pre>
     </article>
   </template>
 

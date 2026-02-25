@@ -1,33 +1,51 @@
 package tools
 
-import "testing"
+import (
+	"context"
+	"strings"
+	"testing"
+)
 
-func TestEvalExpression(t *testing.T) {
-	tests := []struct {
-		name string
-		expr string
-		want float64
+func TestCommandNeedsUserConsent(t *testing.T) {
+	cases := []struct {
+		command string
+		want    bool
 	}{
-		{name: "simple", expr: "1+2*3", want: 7},
-		{name: "paren", expr: "(2+3)*4/5", want: 4},
-		{name: "negative", expr: "-3+5", want: 2},
+		{command: "echo hello", want: false},
+		{command: "whoami", want: true},
+		{command: "printenv", want: true},
+		{command: "cat ~/.ssh/id_rsa", want: true},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := evalExpression(tt.expr)
-			if err != nil {
-				t.Fatalf("evalExpression() error = %v", err)
-			}
-			if got != tt.want {
-				t.Fatalf("evalExpression() = %v, want %v", got, tt.want)
-			}
-		})
+	for _, tc := range cases {
+		got, _ := commandNeedsUserConsent(tc.command)
+		if got != tc.want {
+			t.Fatalf("commandNeedsUserConsent(%q)=%v, want %v", tc.command, got, tc.want)
+		}
 	}
 }
 
-func TestEvalExpressionErr(t *testing.T) {
-	if _, err := evalExpression("1/(2-2)"); err == nil {
-		t.Fatalf("expected division by zero error")
+func TestBashExecRequiresConsentForSensitiveQuery(t *testing.T) {
+	_, err := bashExecHandler(context.Background(), map[string]any{
+		"command": "whoami",
+	})
+	if err == nil {
+		t.Fatalf("expected consent_required error")
+	}
+	if !strings.Contains(err.Error(), "consent_required") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestBashExecWithConsent(t *testing.T) {
+	out, err := bashExecHandler(context.Background(), map[string]any{
+		"command":      "whoami",
+		"user_consent": true,
+	})
+	if err != nil {
+		t.Fatalf("bashExecHandler error: %v", err)
+	}
+	if !strings.Contains(out, "bash succeeded") {
+		t.Fatalf("unexpected output: %s", out)
 	}
 }

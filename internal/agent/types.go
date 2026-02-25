@@ -7,6 +7,9 @@ type ChatRequest struct {
 	SessionID string
 	Message   string
 	Model     string
+	Language  string
+	Region    string
+	AccountID string
 }
 
 // EventSink receives streaming events.
@@ -21,7 +24,9 @@ type intentResult struct {
 }
 
 type todoPlan struct {
-	Todos []todoItem `json:"todos"`
+	Todos          []todoItem `json:"todos"`
+	FallbackReason string     `json:"fallback_reason,omitempty"`
+	FallbackAnswer string     `json:"fallback_answer,omitempty"`
 }
 
 type todoItem struct {
@@ -37,6 +42,14 @@ type stepCheck struct {
 	Reason         string     `json:"reason"`
 	UpdatedTodos   []todoItem `json:"updated_todos"`
 	AssistantReply string     `json:"assistant_reply"`
+}
+
+type userReply struct {
+	Reply string `json:"reply"`
+}
+
+type contextSummary struct {
+	Summary string `json:"summary"`
 }
 
 func mustJSON(v any) string {

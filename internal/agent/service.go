@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"sort"
 	"strings"
 	"time"
@@ -14,6 +13,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 
 	"gogent/internal/config"
+	openaimodel "gogent/internal/llm/openai"
 	"gogent/internal/session"
 	"gogent/internal/skills"
 	"gogent/internal/tools"
@@ -26,6 +26,36 @@ type Service struct {
 	sessions *session.Store
 	tools    *tools.Registry
 	skills   *skills.Registry
+}
+
+type usageStats struct {
+	PromptTokens     int
+	CompletionTokens int
+	TotalTokens      int
+	ModelCalls       int
+}
+
+func (u *usageStats) addFromMessage(msg *schema.Message) {
+	if u == nil || msg == nil || msg.ResponseMeta == nil || msg.ResponseMeta.Usage == nil {
+		return
+	}
+	usage := msg.ResponseMeta.Usage
+	u.PromptTokens += usage.PromptTokens
+	u.CompletionTokens += usage.CompletionTokens
+	u.TotalTokens += usage.TotalTokens
+	u.ModelCalls++
+}
+
+func (u *usageStats) toSessionUsage() session.Usage {
+	if u == nil {
+		return session.Usage{}
+	}
+	return session.Usage{
+		PromptTokens:     u.PromptTokens,
+		CompletionTokens: u.CompletionTokens,
+		TotalTokens:      u.TotalTokens,
+		ModelCalls:       u.ModelCalls,
+	}
 }
 
 // NewService creates the agent service.
@@ -63,19 +93,23 @@ func (s *Service) StreamChat(ctx context.Context, req ChatRequest, sink EventSin
 
 	s.sessions.SetModel(req.SessionID, modelName)
 	s.sessions.AppendMessages(req.SessionID, schema.UserMessage(req.Message))
+	usage := &usageStats{}
 
-	if err := s.ensureContextBudget(ctx, req.SessionID, modelName, sink); err != nil {
+	if err := s.ensureContextBudget(ctx, req.SessionID, modelName, sink, usage); err != nil {
 		return err
 	}
 
 	sess, _ = s.sessions.Get(req.SessionID)
 	conversation := s.buildConversationMessages(sess)
+	if ctxMsg := clientContextSystemMessage(req); ctxMsg != nil {
+		conversation = append([]*schema.Message{ctxMsg}, conversation...)
+	}
 	bound, err := s.model.WithTools(s.tools.ListInfos())
 	if err != nil {
 		return err
 	}
 
-	intent, err := s.classifyIntent(ctx, bound, conversation, modelName)
+	intent, err := s.classifyIntent(ctx, bound, conversation, modelName, usage)
 	if err != nil {
 		return err
 	}
@@ -84,10 +118,61 @@ func (s *Service) StreamChat(ctx context.Context, req ChatRequest, sink EventSin
 	}
 
 	if strings.EqualFold(intent.Intent, "direct") {
-		return s.handleDirect(ctx, req.SessionID, modelName, conversation, bound, sink)
+		if err := s.handleDirect(ctx, req.SessionID, modelName, conversation, bound, sink, usage); err != nil {
+			return err
+		}
+		s.emitTokenUsage(req.SessionID, usage, sink)
+		return nil
 	}
 
-	return s.handleReAct(ctx, req, modelName, conversation, bound, sink)
+	if err := s.handleReAct(ctx, req, modelName, conversation, bound, sink, usage); err != nil {
+		return err
+	}
+	s.emitTokenUsage(req.SessionID, usage, sink)
+	return nil
+}
+
+func (s *Service) emitTokenUsage(sessionID string, usage *usageStats, sink EventSink) {
+	if sink == nil {
+		return
+	}
+	turn := usage.toSessionUsage()
+	snapshot := session.TurnUsage{
+		TurnPromptTokens:        turn.PromptTokens,
+		TurnCompletionTokens:    turn.CompletionTokens,
+		TurnTotalTokens:         turn.TotalTokens,
+		TurnModelCalls:          turn.ModelCalls,
+		SessionPromptTokens:     turn.PromptTokens,
+		SessionCompletionTokens: turn.CompletionTokens,
+		SessionTotalTokens:      turn.TotalTokens,
+		SessionModelCalls:       turn.ModelCalls,
+	}
+	if saved, ok := s.sessions.RecordTurnUsage(sessionID, turn); ok {
+		snapshot = saved
+	} else if total, ok := s.sessions.AddUsage(sessionID, turn); ok {
+		snapshot.SessionPromptTokens = total.PromptTokens
+		snapshot.SessionCompletionTokens = total.CompletionTokens
+		snapshot.SessionTotalTokens = total.TotalTokens
+		snapshot.SessionModelCalls = total.ModelCalls
+	}
+
+	_ = sink.Send("token_usage", map[string]any{
+		// Backward-compatible fields (turn-level).
+		"prompt_tokens":     snapshot.TurnPromptTokens,
+		"completion_tokens": snapshot.TurnCompletionTokens,
+		"total_tokens":      snapshot.TurnTotalTokens,
+		"model_calls":       snapshot.TurnModelCalls,
+		// Explicit turn fields.
+		"turn_prompt_tokens":     snapshot.TurnPromptTokens,
+		"turn_completion_tokens": snapshot.TurnCompletionTokens,
+		"turn_total_tokens":      snapshot.TurnTotalTokens,
+		"turn_model_calls":       snapshot.TurnModelCalls,
+		// Session cumulative fields.
+		"session_prompt_tokens":     snapshot.SessionPromptTokens,
+		"session_completion_tokens": snapshot.SessionCompletionTokens,
+		"session_total_tokens":      snapshot.SessionTotalTokens,
+		"session_model_calls":       snapshot.SessionModelCalls,
+	})
 }
 
 func (s *Service) handleDirect(
@@ -96,9 +181,13 @@ func (s *Service) handleDirect(
 	conversation []*schema.Message,
 	m model.ToolCallingChatModel,
 	sink EventSink,
+	usage *usageStats,
 ) error {
-	msgs := append([]*schema.Message{schema.SystemMessage("直接回答用户问题。不要调用工具。")}, cloneMessages(conversation)...)
-	final, err := s.streamAnswer(ctx, m, msgs, modelName, sink)
+	msgs := append([]*schema.Message{
+		schema.SystemMessage("直接回答用户问题。不要调用工具。"),
+		schema.SystemMessage(userReplyJSONPrompt),
+	}, cloneMessages(conversation)...)
+	final, err := s.generateUserReplyJSON(ctx, m, msgs, modelName, sink, usage)
 	if err != nil {
 		return err
 	}
@@ -114,13 +203,22 @@ func (s *Service) handleReAct(
 	conversation []*schema.Message,
 	m model.ToolCallingChatModel,
 	sink EventSink,
+	usage *usageStats,
 ) error {
-	plan, err := s.makePlan(ctx, m, conversation, modelName)
+	plan, err := s.makePlan(ctx, m, conversation, modelName, usage)
 	if err != nil {
 		return err
 	}
 	if len(plan.Todos) == 0 {
-		return errors.New("empty todo list")
+		assistantReply, err := s.buildNoToolFallbackReply(
+			ctx, m, modelName, conversation, req.Message, plan.FallbackReason, plan.FallbackAnswer, nil, sink, usage,
+		)
+		if err != nil {
+			return err
+		}
+		s.sessions.AppendMessages(req.SessionID, schema.AssistantMessage(assistantReply, nil))
+		_ = sink.Send("final", map[string]any{"content": assistantReply})
+		return nil
 	}
 
 	execLogs := make([]string, 0, 32)
@@ -164,7 +262,7 @@ func (s *Service) handleReAct(
 				return err
 			}
 
-			check, chkErr := s.checkStep(ctx, m, modelName, req.Message, td, result, plan.Todos, execLogs)
+			check, chkErr := s.checkStep(ctx, m, modelName, req.Message, td, result, plan.Todos, execLogs, usage)
 			if chkErr != nil {
 				return chkErr
 			}
@@ -184,7 +282,7 @@ func (s *Service) handleReAct(
 					break
 				}
 
-				replan, rErr := s.replan(ctx, m, modelName, req.Message, execLogs)
+				replan, rErr := s.replan(ctx, m, modelName, req.Message, execLogs, usage)
 				if rErr != nil {
 					return rErr
 				}
@@ -195,15 +293,30 @@ func (s *Service) handleReAct(
 		}
 
 		if replanned {
+			if len(plan.Todos) == 0 {
+				assistantReply, err = s.buildNoToolFallbackReply(
+					ctx, m, modelName, conversation, req.Message, plan.FallbackReason, plan.FallbackAnswer, execLogs, sink, usage,
+				)
+				if err != nil {
+					return err
+				}
+				goto FINAL
+			}
 			continue
 		}
 
 		// All todos succeeded but not done, ask for another plan.
-		nextPlan, rErr := s.replan(ctx, m, modelName, req.Message, execLogs)
+		nextPlan, rErr := s.replan(ctx, m, modelName, req.Message, execLogs, usage)
 		if rErr != nil {
 			return rErr
 		}
 		if len(nextPlan.Todos) == 0 {
+			assistantReply, err = s.buildNoToolFallbackReply(
+				ctx, m, modelName, conversation, req.Message, nextPlan.FallbackReason, nextPlan.FallbackAnswer, execLogs, sink, usage,
+			)
+			if err != nil {
+				return err
+			}
 			break
 		}
 		plan = nextPlan
@@ -213,14 +326,16 @@ FINAL:
 	if assistantReply == "" {
 		finalMsgs := append(cloneMessages(conversation),
 			schema.SystemMessage(finalAnswerPrompt),
+			schema.SystemMessage(userReplyJSONPrompt),
 			schema.UserMessage("用户目标："+req.Message+"\n\n执行日志：\n"+strings.Join(execLogs, "\n")),
 		)
-		answer, err := s.streamAnswer(ctx, m, finalMsgs, modelName, sink)
+		answer, err := s.generateUserReplyJSON(ctx, m, finalMsgs, modelName, sink, usage)
 		if err != nil {
 			return err
 		}
 		assistantReply = answer
 	}
+	assistantReply = normalizeUserFacingAnswer(assistantReply)
 
 	s.sessions.AppendMessages(req.SessionID, schema.AssistantMessage(assistantReply, nil))
 	if err := sink.Send("final", map[string]any{"content": assistantReply}); err != nil {
@@ -234,15 +349,12 @@ func (s *Service) classifyIntent(
 	m model.ToolCallingChatModel,
 	conversation []*schema.Message,
 	modelName string,
+	usage *usageStats,
 ) (*intentResult, error) {
 	msgs := append([]*schema.Message{schema.SystemMessage(intentPrompt)}, cloneMessages(conversation)...)
-	raw, err := s.generateText(ctx, m, msgs, modelName)
-	if err != nil {
-		return nil, err
-	}
-
 	intent := &intentResult{}
-	if err := decodeLooseJSON(raw, intent); err != nil {
+	raw, err := s.generateJSON(ctx, m, msgs, modelName, "intent_result", intentResultSchema(), intent, usage)
+	if err != nil {
 		return nil, fmt.Errorf("decode intent json: %w raw=%s", err, raw)
 	}
 	intent.Intent = strings.ToLower(strings.TrimSpace(intent.Intent))
@@ -260,14 +372,12 @@ func (s *Service) makePlan(
 	m model.ToolCallingChatModel,
 	conversation []*schema.Message,
 	modelName string,
+	usage *usageStats,
 ) (*todoPlan, error) {
 	msgs := append([]*schema.Message{schema.SystemMessage(planPrompt)}, cloneMessages(conversation)...)
-	raw, err := s.generateText(ctx, m, msgs, modelName)
-	if err != nil {
-		return nil, err
-	}
 	plan := &todoPlan{}
-	if err := decodeLooseJSON(raw, plan); err != nil {
+	raw, err := s.generateJSON(ctx, m, msgs, modelName, "todo_plan", todoPlanSchema(), plan, usage)
+	if err != nil {
 		return nil, fmt.Errorf("decode plan json: %w raw=%s", err, raw)
 	}
 	plan.Todos = filterValidTodos(plan.Todos, s.tools)
@@ -282,6 +392,7 @@ func (s *Service) checkStep(
 	toolResult string,
 	currentTodos []todoItem,
 	execLogs []string,
+	usage *usageStats,
 ) (*stepCheck, error) {
 	payload := map[string]any{
 		"user_goal":     userGoal,
@@ -296,13 +407,10 @@ func (s *Service) checkStep(
 		schema.SystemMessage(stepCheckPrompt),
 		schema.UserMessage(mustJSON(payload)),
 	}
-	text, err := s.generateText(ctx, m, msgs, modelName)
-	if err != nil {
-		return nil, err
-	}
 	out := &stepCheck{}
-	if err := decodeLooseJSON(text, out); err != nil {
-		return nil, fmt.Errorf("decode step check json: %w raw=%s", err, text)
+	raw, err := s.generateJSON(ctx, m, msgs, modelName, "step_check", stepCheckSchema(), out, usage)
+	if err != nil {
+		return nil, fmt.Errorf("decode step check json: %w raw=%s", err, raw)
 	}
 	if len(out.UpdatedTodos) > 0 {
 		out.UpdatedTodos = filterValidTodos(out.UpdatedTodos, s.tools)
@@ -315,6 +423,7 @@ func (s *Service) replan(
 	m model.ToolCallingChatModel,
 	modelName, userGoal string,
 	execLogs []string,
+	usage *usageStats,
 ) (*todoPlan, error) {
 	payload := map[string]any{
 		"user_goal": userGoal,
@@ -326,19 +435,68 @@ func (s *Service) replan(
 		schema.SystemMessage(replanPrompt),
 		schema.UserMessage(mustJSON(payload)),
 	}
-	text, err := s.generateText(ctx, m, msgs, modelName)
-	if err != nil {
-		return nil, err
-	}
 	plan := &todoPlan{}
-	if err := decodeLooseJSON(text, plan); err != nil {
-		return nil, fmt.Errorf("decode replan json: %w raw=%s", err, text)
+	raw, err := s.generateJSON(ctx, m, msgs, modelName, "todo_replan", todoPlanSchema(), plan, usage)
+	if err != nil {
+		return nil, fmt.Errorf("decode replan json: %w raw=%s", err, raw)
 	}
 	plan.Todos = filterValidTodos(plan.Todos, s.tools)
 	return plan, nil
 }
 
-func (s *Service) ensureContextBudget(ctx context.Context, sessionID, modelName string, sink EventSink) error {
+func (s *Service) buildNoToolFallbackReply(
+	ctx context.Context,
+	m model.ToolCallingChatModel,
+	modelName string,
+	conversation []*schema.Message,
+	userGoal string,
+	reason string,
+	fallbackAnswer string,
+	execLogs []string,
+	sink EventSink,
+	usage *usageStats,
+) (string, error) {
+	if direct := strings.TrimSpace(fallbackAnswer); direct != "" {
+		if sink != nil {
+			_ = sink.Send("no_tool_fallback", map[string]any{
+				"reason":   strings.TrimSpace(reason),
+				"mode":     "llm_direct_answer",
+				"exec_log": len(execLogs),
+			})
+		}
+		return normalizeUserFacingAnswer(direct), nil
+	}
+
+	if sink != nil {
+		_ = sink.Send("no_tool_fallback", map[string]any{
+			"reason":   strings.TrimSpace(reason),
+			"mode":     "llm_generate_answer",
+			"exec_log": len(execLogs),
+		})
+	}
+
+	availableTools := make([]string, 0, len(s.tools.List()))
+	for _, t := range s.tools.List() {
+		availableTools = append(availableTools, t.Info.Name)
+	}
+
+	payload := map[string]any{
+		"user_goal":         userGoal,
+		"fallback_reason":   strings.TrimSpace(reason),
+		"fallback_answer":   strings.TrimSpace(fallbackAnswer),
+		"available_tools":   availableTools,
+		"execution_summary": strings.Join(execLogs, "\n"),
+	}
+
+	msgs := append(cloneMessages(conversation),
+		schema.SystemMessage(noToolFallbackPrompt),
+		schema.SystemMessage(userReplyJSONPrompt),
+		schema.UserMessage(mustJSON(payload)),
+	)
+	return s.generateUserReplyJSON(ctx, m, msgs, modelName, sink, usage)
+}
+
+func (s *Service) ensureContextBudget(ctx context.Context, sessionID, modelName string, sink EventSink, usage *usageStats) error {
 	sess, ok := s.sessions.Get(sessionID)
 	if !ok {
 		return fmt.Errorf("session not found: %s", sessionID)
@@ -360,10 +518,12 @@ func (s *Service) ensureContextBudget(ctx context.Context, sessionID, modelName 
 		schema.UserMessage(mustJSON(payload)),
 	}
 
-	text, err := s.generateText(ctx, s.model, msgs, modelName)
+	out := &contextSummary{}
+	raw, err := s.generateJSON(ctx, s.model, msgs, modelName, "context_summary", contextSummarySchema(), out, usage)
 	if err != nil {
-		return err
+		return fmt.Errorf("decode context summary json: %w raw=%s", err, raw)
 	}
+	text := strings.TrimSpace(out.Summary)
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return nil
@@ -382,64 +542,92 @@ func (s *Service) ensureContextBudget(ctx context.Context, sessionID, modelName 
 	return nil
 }
 
-func (s *Service) generateText(
-	ctx context.Context,
-	m model.ToolCallingChatModel,
-	messages []*schema.Message,
-	modelName string,
-) (string, error) {
-	msg, err := m.Generate(ctx, messages,
-		model.WithModel(modelName),
-		model.WithToolChoice(schema.ToolChoiceForbidden),
-	)
-	if err != nil {
-		return "", err
-	}
-	if msg == nil {
-		return "", errors.New("empty model response")
-	}
-	return strings.TrimSpace(msg.Content), nil
-}
-
-func (s *Service) streamAnswer(
+func (s *Service) generateUserReplyJSON(
 	ctx context.Context,
 	m model.ToolCallingChatModel,
 	messages []*schema.Message,
 	modelName string,
 	sink EventSink,
+	usage *usageStats,
 ) (string, error) {
-	stream, err := m.Stream(ctx, messages,
-		model.WithModel(modelName),
-		model.WithToolChoice(schema.ToolChoiceForbidden),
-	)
+	out := &userReply{}
+	raw, err := s.generateJSON(ctx, m, messages, modelName, "user_reply", userReplySchema(), out, usage)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("decode user reply json: %w raw=%s", err, raw)
 	}
-	defer stream.Close()
-
-	var builder strings.Builder
-	for {
-		chunk, recvErr := stream.Recv()
-		if recvErr != nil {
-			if errors.Is(recvErr, io.EOF) {
-				break
-			}
-			return "", recvErr
-		}
-		if chunk == nil || chunk.Content == "" {
-			continue
-		}
-		builder.WriteString(chunk.Content)
-		if err := sink.Send("token", map[string]any{"content": chunk.Content}); err != nil {
+	reply := normalizeUserFacingAnswer(out.Reply)
+	if reply == "" {
+		reply = normalizeUserFacingAnswer(raw)
+	}
+	if reply == "" {
+		return "", errors.New("empty user reply")
+	}
+	if sink != nil {
+		if err := sink.Send("token", map[string]any{"content": reply}); err != nil {
 			return "", err
 		}
 	}
+	return reply, nil
+}
 
-	result := strings.TrimSpace(builder.String())
-	if result == "" {
-		return "", errors.New("empty streaming response")
+func (s *Service) generateJSON(
+	ctx context.Context,
+	m model.ToolCallingChatModel,
+	messages []*schema.Message,
+	modelName, schemaName string,
+	schemaDef map[string]any,
+	dest any,
+	usage *usageStats,
+) (string, error) {
+	strictOpts := []model.Option{
+		model.WithModel(modelName),
+		model.WithToolChoice(schema.ToolChoiceForbidden),
+		openaimodel.WithResponseFormatJSONSchema(schemaName, schemaDef, true),
 	}
-	return result, nil
+	looseOpts := []model.Option{
+		model.WithModel(modelName),
+		model.WithToolChoice(schema.ToolChoiceForbidden),
+		openaimodel.WithResponseFormatJSONObject(),
+	}
+
+	msg, err := m.Generate(ctx, messages, strictOpts...)
+	if err != nil {
+		// Some OpenAI-compatible backends may not support json_schema.
+		msg, err = m.Generate(ctx, messages, looseOpts...)
+		if err != nil {
+			return "", err
+		}
+	}
+	if msg == nil {
+		return "", errors.New("empty model response")
+	}
+	usage.addFromMessage(msg)
+	raw := strings.TrimSpace(msg.Content)
+	if err := decodeLooseJSON(raw, dest); err == nil {
+		return raw, nil
+	}
+
+	// One repair attempt: force model to re-output valid JSON only.
+	repairMsgs := append(cloneMessages(messages),
+		schema.SystemMessage("你上一条输出不是合法 JSON。现在只输出符合 schema 的 JSON，不要输出其他文本。"),
+		schema.UserMessage("schema="+mustJSON(schemaDef)+"\ninvalid_output="+raw),
+	)
+	repairMsg, repairErr := m.Generate(ctx, repairMsgs, strictOpts...)
+	if repairErr != nil {
+		repairMsg, repairErr = m.Generate(ctx, repairMsgs, looseOpts...)
+		if repairErr != nil {
+			return raw, repairErr
+		}
+	}
+	if repairMsg == nil {
+		return raw, errors.New("empty model response in repair")
+	}
+	usage.addFromMessage(repairMsg)
+	repairRaw := strings.TrimSpace(repairMsg.Content)
+	if err := decodeLooseJSON(repairRaw, dest); err != nil {
+		return repairRaw, err
+	}
+	return repairRaw, nil
 }
 
 func (s *Service) buildConversationMessages(sess *session.Session) []*schema.Message {
@@ -452,6 +640,21 @@ func (s *Service) buildConversationMessages(sess *session.Session) []*schema.Mes
 	}
 	msgs = append(msgs, cloneMessages(sess.Messages)...)
 	return msgs
+}
+
+func clientContextSystemMessage(req ChatRequest) *schema.Message {
+	language := strings.TrimSpace(req.Language)
+	region := strings.TrimSpace(req.Region)
+	accountID := strings.TrimSpace(req.AccountID)
+	if language == "" && region == "" && accountID == "" {
+		return nil
+	}
+	return schema.SystemMessage(
+		"请求上下文（由前端提供）：" +
+			"\nlanguage=" + language +
+			"\nregion=" + region +
+			"\naccount_id=" + accountID,
+	)
 }
 
 func (s *Service) catalogPrompt() string {
@@ -541,6 +744,149 @@ func cloneMessages(in []*schema.Message) []*schema.Message {
 		out = append(out, &cp)
 	}
 	return out
+}
+
+var preferredAnswerKeys = []string{
+	"reply",
+	"final_answer",
+	"answer",
+	"assistant_reply",
+	"content",
+	"message",
+	"output",
+	"result",
+	"text",
+	"fallback_answer",
+	"summary",
+}
+
+func normalizeUserFacingAnswer(raw string) string {
+	text := strings.TrimSpace(raw)
+	if text == "" {
+		return ""
+	}
+
+	var parsed any
+	if err := decodeLooseJSON(text, &parsed); err != nil {
+		return text
+	}
+
+	if picked := pickAnswerText(parsed); picked != "" {
+		return picked
+	}
+	if flat := flattenJSONToText(parsed); flat != "" {
+		return flat
+	}
+	return text
+}
+
+func pickAnswerText(v any) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case map[string]any:
+		for _, k := range preferredAnswerKeys {
+			if val, ok := x[k]; ok {
+				if s := scalarToText(val); s != "" {
+					return s
+				}
+			}
+		}
+		if len(x) == 1 {
+			for _, val := range x {
+				if s := scalarToText(val); s != "" {
+					return s
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func flattenJSONToText(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return strings.TrimSpace(x)
+	case bool:
+		if x {
+			return "true"
+		}
+		return "false"
+	case float64:
+		return strings.TrimSpace(fmt.Sprintf("%v", x))
+	case []any:
+		lines := make([]string, 0, len(x))
+		for _, item := range x {
+			val := scalarToText(item)
+			if val == "" {
+				val = compactJSON(item)
+			}
+			if val == "" {
+				continue
+			}
+			lines = append(lines, "- "+val)
+		}
+		return strings.Join(lines, "\n")
+	case map[string]any:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		lines := make([]string, 0, len(keys))
+		for _, k := range keys {
+			val := x[k]
+			oneLine := scalarToText(val)
+			if oneLine != "" {
+				lines = append(lines, fmt.Sprintf("%s: %s", k, oneLine))
+				continue
+			}
+			flat := flattenJSONToText(val)
+			if flat == "" {
+				flat = compactJSON(val)
+			}
+			if flat == "" {
+				continue
+			}
+			if strings.Contains(flat, "\n") {
+				lines = append(lines, k+":")
+				lines = append(lines, flat)
+			} else {
+				lines = append(lines, fmt.Sprintf("%s: %s", k, flat))
+			}
+		}
+		return strings.Join(lines, "\n")
+	default:
+		return strings.TrimSpace(fmt.Sprintf("%v", x))
+	}
+}
+
+func scalarToText(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return strings.TrimSpace(x)
+	case bool:
+		if x {
+			return "true"
+		}
+		return "false"
+	case float64:
+		return strings.TrimSpace(fmt.Sprintf("%v", x))
+	default:
+		return ""
+	}
+}
+
+func compactJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
 }
 
 func filterValidTodos(in []todoItem, registry *tools.Registry) []todoItem {

@@ -47,6 +47,7 @@ CONFIG_FILE=/path/to/config.toml go run ./cmd/server
 
 ```toml
 addr = ":8080"
+session_db_path = "data/gogent.db"
 default_model = "gpt-4o-mini"
 context_threshold = 0.8
 keep_recent_messages = 10
@@ -65,17 +66,47 @@ timeout_seconds = 90
 说明：
 - `openai.api_key` 可留空，通过 `OPENAI_API_KEY` 环境变量注入
 - `default_model` 必须在 `model_context_windows` 中存在
+- `session_db_path` 是 session 持久化 SQLite 文件路径
+
+## Session 持久化（SQLite）
+
+session 数据已从内存存储改为 SQLite 持久化，默认库文件：`data/gogent.db`。
+
+表设计：
+- `sessions`
+  - `id` (TEXT, PK)
+  - `model` / `summary`
+  - `accum_prompt_tokens` / `accum_completion_tokens` / `accum_total_tokens` / `accum_model_calls`
+  - `created_at` / `updated_at`（RFC3339Nano UTC）
+- `session_messages`
+  - `id` (INTEGER, PK)
+  - `session_id` (FK -> `sessions.id`, `ON DELETE CASCADE`)
+  - `seq`（会话内消息序号，唯一）
+  - `message_json`（完整 `schema.Message` JSON）
+  - `created_at`
+- `session_usages`
+  - `id` (INTEGER, PK)
+  - `session_id` (FK -> `sessions.id`, `ON DELETE CASCADE`)
+  - `turn_index`（会话内轮次序号，唯一）
+  - `turn_*`（本轮 token 与 llm call）
+  - `session_*`（会话累计 token 与 llm call 快照）
+  - `created_at`
+
+索引：
+- `idx_session_messages_session_seq(session_id, seq)`
+- `idx_session_usages_session_turn(session_id, turn_index)`
+- `idx_sessions_updated_at(updated_at DESC)`
 
 ## API
 
-- `GET /api/health`
-- `GET /api/tools`
-- `GET /api/skills`
-- `GET /api/sessions`
-- `POST /api/sessions`
-- `GET /api/sessions/{id}`
-- `DELETE /api/sessions/{id}`
-- `POST /api/sessions/{id}/chat/stream`（SSE）
+- `POST /api/health`
+- `POST /api/tools`
+- `POST /api/skills`
+- `POST /api/sessions/list`
+- `POST /api/sessions/create`
+- `POST /api/sessions/get`（body: `{"id":"..."}`）
+- `POST /api/sessions/delete`（body: `{"id":"..."}`）
+- `POST /api/sessions/chat/stream`（SSE，body 需包含 `session_id`）
 
 SSE 事件包括：
 - `ready`

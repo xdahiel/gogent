@@ -1,11 +1,12 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"math"
-	"strconv"
+	"os/exec"
+	"regexp"
 	"strings"
 	"time"
 
@@ -17,199 +18,88 @@ func DefaultTools() []Tool {
 	return []Tool{
 		{
 			Info: &schema.ToolInfo{
-				Name: "time.now",
-				Desc: "获取当前时间，可指定时区（timezone，例如 Asia/Shanghai）。",
+				Name: "bash.exec",
+				Desc: "在服务端执行一条 bash 命令。",
 				ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-					"timezone": {
+					"command": {
 						Type:     schema.String,
-						Desc:     "IANA 时区名，缺省为 UTC。",
+						Desc:     "要执行的 bash 命令。",
+						Required: true,
+					},
+					"timeout_seconds": {
+						Type:     schema.Integer,
+						Desc:     "命令超时时间（秒），默认 10，最大 120。",
+						Required: false,
+					},
+					"user_consent": {
+						Type:     schema.Boolean,
+						Desc:     "当命令涉及查询用户信息时，必须显式为 true（表示已获得用户同意）。",
 						Required: false,
 					},
 				}),
 			},
-			Handler: timeNowHandler,
-		},
-		{
-			Info: &schema.ToolInfo{
-				Name: "math.calc",
-				Desc: "计算基础数学表达式，例如 (2+3)*4/5。",
-				ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-					"expression": {
-						Type:     schema.String,
-						Desc:     "仅允许 + - * / 和括号。",
-						Required: true,
-					},
-				}),
-			},
-			Handler: mathCalcHandler,
-		},
-		{
-			Info: &schema.ToolInfo{
-				Name: "text.upper",
-				Desc: "把输入文本转成大写。",
-				ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-					"text": {
-						Type:     schema.String,
-						Desc:     "原始文本。",
-						Required: true,
-					},
-				}),
-			},
-			Handler: textUpperHandler,
+			Handler: bashExecHandler,
 		},
 	}
 }
 
-func timeNowHandler(_ context.Context, args map[string]any) (string, error) {
-	tz := readString(args, "timezone", "UTC")
-	loc, err := time.LoadLocation(tz)
-	if err != nil {
-		return "", fmt.Errorf("invalid timezone %q: %w", tz, err)
+func bashExecHandler(ctx context.Context, args map[string]any) (string, error) {
+	command := strings.TrimSpace(readString(args, "command", ""))
+	if command == "" {
+		return "", errors.New("command is required")
 	}
-	now := time.Now().In(loc)
-	return now.Format(time.RFC3339), nil
-}
-
-func mathCalcHandler(_ context.Context, args map[string]any) (string, error) {
-	expr := strings.TrimSpace(readString(args, "expression", ""))
-	if expr == "" {
-		return "", errors.New("expression is required")
-	}
-	value, err := evalExpression(expr)
-	if err != nil {
-		return "", err
-	}
-	return strconv.FormatFloat(value, 'f', -1, 64), nil
-}
-
-func textUpperHandler(_ context.Context, args map[string]any) (string, error) {
-	text := readString(args, "text", "")
-	if text == "" {
-		return "", errors.New("text is required")
-	}
-	return strings.ToUpper(text), nil
-}
-
-// evalExpression evaluates + - * / and parentheses.
-func evalExpression(input string) (float64, error) {
-	p := &exprParser{src: strings.ReplaceAll(input, " ", "")}
-	val, err := p.parseExpr()
-	if err != nil {
-		return 0, err
-	}
-	if p.pos != len(p.src) {
-		return 0, fmt.Errorf("unexpected token at pos %d", p.pos)
-	}
-	if math.IsInf(val, 0) || math.IsNaN(val) {
-		return 0, errors.New("invalid math result")
-	}
-	return val, nil
-}
-
-type exprParser struct {
-	src string
-	pos int
-}
-
-func (p *exprParser) parseExpr() (float64, error) {
-	left, err := p.parseTerm()
-	if err != nil {
-		return 0, err
-	}
-	for p.pos < len(p.src) {
-		op := p.src[p.pos]
-		if op != '+' && op != '-' {
-			break
-		}
-		p.pos++
-		right, err := p.parseTerm()
-		if err != nil {
-			return 0, err
-		}
-		if op == '+' {
-			left += right
-		} else {
-			left -= right
-		}
-	}
-	return left, nil
-}
-
-func (p *exprParser) parseTerm() (float64, error) {
-	left, err := p.parseFactor()
-	if err != nil {
-		return 0, err
-	}
-	for p.pos < len(p.src) {
-		op := p.src[p.pos]
-		if op != '*' && op != '/' {
-			break
-		}
-		p.pos++
-		right, err := p.parseFactor()
-		if err != nil {
-			return 0, err
-		}
-		if op == '*' {
-			left *= right
-		} else {
-			if right == 0 {
-				return 0, errors.New("division by zero")
-			}
-			left /= right
-		}
-	}
-	return left, nil
-}
-
-func (p *exprParser) parseFactor() (float64, error) {
-	if p.pos >= len(p.src) {
-		return 0, errors.New("unexpected end of expression")
-	}
-	if p.src[p.pos] == '(' {
-		p.pos++
-		val, err := p.parseExpr()
-		if err != nil {
-			return 0, err
-		}
-		if p.pos >= len(p.src) || p.src[p.pos] != ')' {
-			return 0, errors.New("missing closing parenthesis")
-		}
-		p.pos++
-		return val, nil
-	}
-	if p.src[p.pos] == '+' || p.src[p.pos] == '-' {
-		sign := p.src[p.pos]
-		p.pos++
-		val, err := p.parseFactor()
-		if err != nil {
-			return 0, err
-		}
-		if sign == '-' {
-			return -val, nil
-		}
-		return val, nil
+	userConsent := readBool(args, "user_consent", false)
+	if needConsent, reason := commandNeedsUserConsent(command); needConsent && !userConsent {
+		return "", fmt.Errorf(
+			"consent_required: bash.exec 检测到命令可能查询用户信息（%s）。请先向用户征得同意，再以 args.user_consent=true 重新执行。\ncommand: %s",
+			reason, command,
+		)
 	}
 
-	start := p.pos
-	hasDot := false
-	for p.pos < len(p.src) {
-		c := p.src[p.pos]
-		if c >= '0' && c <= '9' {
-			p.pos++
-			continue
-		}
-		if c == '.' && !hasDot {
-			hasDot = true
-			p.pos++
-			continue
-		}
-		break
+	timeoutSeconds := readInt(args, "timeout_seconds", 10)
+	if timeoutSeconds <= 0 {
+		timeoutSeconds = 10
 	}
-	if start == p.pos {
-		return 0, fmt.Errorf("invalid number at pos %d", p.pos)
+	if timeoutSeconds > 120 {
+		timeoutSeconds = 120
 	}
-	return strconv.ParseFloat(p.src[start:p.pos], 64)
+
+	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSeconds)*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(runCtx, "bash", "-lc", command)
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	start := time.Now()
+	runErr := cmd.Run()
+	costMs := time.Since(start).Milliseconds()
+
+	stdoutText := truncateTextBlock(strings.TrimSpace(stdout.String()), 12000)
+	stderrText := truncateTextBlock(strings.TrimSpace(stderr.String()), 12000)
+
+	if runCtx.Err() == context.DeadlineExceeded {
+		return "", fmt.Errorf("bash timeout after %ds\ncommand: %s\nstdout:\n%s\nstderr:\n%s", timeoutSeconds, command, stdoutText, stderrText)
+	}
+
+	if runErr != nil {
+		exitCode := -1
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) {
+			exitCode = exitErr.ExitCode()
+		}
+		return "", fmt.Errorf("bash failed (exit_code=%d, duration_ms=%d)\ncommand: %s\nstdout:\n%s\nstderr:\n%s", exitCode, costMs, command, stdoutText, stderrText)
+	}
+
+	if stdoutText == "" {
+		stdoutText = "<empty>"
+	}
+	if stderrText == "" {
+		stderrText = "<empty>"
+	}
+	return fmt.Sprintf("bash succeeded (duration_ms=%d)\ncommand: %s\nstdout:\n%s\nstderr:\n%s", costMs, command, stdoutText, stderrText), nil
 }
 
 func readString(args map[string]any, key, def string) string {
@@ -228,4 +118,91 @@ func readString(args map[string]any, key, def string) string {
 		return def
 	}
 	return s
+}
+
+func readInt(args map[string]any, key string, def int) int {
+	if args == nil {
+		return def
+	}
+	v, ok := args[key]
+	if !ok || v == nil {
+		return def
+	}
+	switch t := v.(type) {
+	case int:
+		return t
+	case int64:
+		return int(t)
+	case float64:
+		return int(t)
+	default:
+		return def
+	}
+}
+
+func readBool(args map[string]any, key string, def bool) bool {
+	if args == nil {
+		return def
+	}
+	v, ok := args[key]
+	if !ok || v == nil {
+		return def
+	}
+	switch t := v.(type) {
+	case bool:
+		return t
+	default:
+		return def
+	}
+}
+
+type sensitiveCommandRule struct {
+	re     *regexp.Regexp
+	reason string
+}
+
+var sensitiveCommandRules = []sensitiveCommandRule{
+	{
+		re:     regexp.MustCompile(`\b(whoami|id|groups|finger|last|users|w)\b`),
+		reason: "账号/登录身份查询",
+	},
+	{
+		re:     regexp.MustCompile(`\b(printenv|env|set|history)\b`),
+		reason: "环境变量或历史命令查询",
+	},
+	{
+		re:     regexp.MustCompile(`(^|[\s;&|])~\/|/users/|/home/`),
+		reason: "访问用户主目录路径",
+	},
+	{
+		re:     regexp.MustCompile(`\.(ssh|aws|gnupg|kube|docker)/|id_rsa|id_ed25519`),
+		reason: "访问凭据或密钥相关路径",
+	},
+	{
+		re:     regexp.MustCompile(`/etc/passwd|/etc/shadow|\bdscl\b|\bsecurity\s+find-`),
+		reason: "系统账户或钥匙串信息查询",
+	},
+}
+
+func commandNeedsUserConsent(command string) (bool, string) {
+	normalized := strings.ToLower(strings.TrimSpace(command))
+	if normalized == "" {
+		return false, ""
+	}
+	for _, rule := range sensitiveCommandRules {
+		if rule.re.MatchString(normalized) {
+			return true, rule.reason
+		}
+	}
+	return false, ""
+}
+
+func truncateTextBlock(text string, maxChars int) string {
+	if text == "" {
+		return ""
+	}
+	if maxChars <= 0 || len(text) <= maxChars {
+		return text
+	}
+	return text[:maxChars] + fmt.Sprintf("\n... [truncated %d chars]", len(text)-maxChars)
 }

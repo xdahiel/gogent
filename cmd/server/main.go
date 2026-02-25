@@ -33,7 +33,11 @@ func main() {
 		Timeout: cfg.OpenAITimeout(),
 	})
 
-	sessionStore := session.NewStore()
+	sessionStore, err := session.NewStore(cfg.SessionDBPath)
+	if err != nil {
+		log.Fatalf("init session store failed: %v", err)
+	}
+	defer sessionStore.Close()
 	toolReg := tools.NewRegistry(tools.DefaultTools())
 	skillReg := skills.NewRegistry()
 
