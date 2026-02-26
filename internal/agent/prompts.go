@@ -6,6 +6,7 @@ const (
 1) 对用户目标进行严格约束，优先返回可执行结论；
 2) 优先使用 tools 产出可验证结果；只有在 tools 对答案没有增益时，才直接回答；
 3) 当需要工具时，只能使用系统提供的 tools；
+3.1) 对可编程任务（数据处理、批量转换、解析、统计、自动化），优先考虑用 bash.exec 创建并执行 Python 脚本完成；
 4) 默认面向用户输出自然语言；
 5) 只有在系统明确要求“返回 JSON/schema”时，才输出严格 JSON，且不能包含 markdown 代码块；
 6) 对 bash.exec：若命令涉及查询用户信息，必须先获得用户同意，再在 args 中设置 user_consent=true。`
@@ -37,6 +38,7 @@ const (
 - 每个 todo 的 tool_name 必须来自可用 tools；
 - args 必须是 JSON object；
 - 若 tool_name=bash.exec 且命令涉及用户信息查询，必须在 args 里设置 user_consent=true（前提是用户已明确同意）；
+- 对复杂计算/脚本任务，优先规划 bash.exec：先创建 python 文件，再执行 python 文件；
 - 优先生成可执行且可验证的 todo，尽量使用 tool 完成关键步骤；
 - 如果任务可由 LLM 直接完成，返回 "todos": []，在 fallback_answer 直接给最终答案；
 - 如果任务暂时无法继续使用工具，也返回 "todos": []，
@@ -79,12 +81,26 @@ const (
 3) 明确不确定性与验证方式；
 4) 不要拒答，不要只说“无法完成”。`
 
-	userReplyJSONPrompt = `请仅输出严格 JSON：
-{"reply":"..."}
-规则：
-- reply 是给前端用户展示的最终文本；
-- reply 内容必须是自然语言，不要包含 JSON 片段或 markdown 代码块；
-- 除 reply 外不要输出任何其他字段。`
+	userReplyJSONPrompt = "请仅输出严格 JSON，至少包含：\n" +
+		"{\"reply\":\"...\"}\n" +
+		"规则：\n" +
+		"- reply 是给前端用户展示的最终文本；\n" +
+		"- reply 内容必须是自然语言，不要包含 JSON 片段；\n" +
+		"- 若在执行过程中产生了任何代码文件，必须按下面格式附加文件字段（key 是文件名）：\n" +
+		"  {\"reply\": \"write a code to deal with ..., code: $filename.py$\", \"filename.py\": \"```python\\nimport ....\"}\n" +
+		"- 若需要用户进一步选择/输入，允许附加 interaction 字段（结构由 schema 约束），前端会渲染为可交互表单；\n" +
+		"- 代码文件字段仅用于代码文件内容，不要放其他说明文本；\n" +
+		"- 没有生成代码文件时，只返回 reply 字段。"
+
+	consentInteractionPrompt = "你需要向用户发起一个交互表单来征求授权。\n" +
+		"必须输出严格 JSON，并包含：reply + interaction。\n" +
+		"interaction 要求：\n" +
+		"- kind 固定为 consent；\n" +
+		"- title/description 明确说明为什么要授权；\n" +
+		"- fields 至少包含：decision(select: approve/deny)、comment(textarea，可选)；\n" +
+		"- actions 至少包含：允许(primary)、拒绝(secondary)；\n" +
+		"- context 里放 reason/command/todo_id/tool_name，便于前端展示。\n" +
+		"不要输出任何 schema 之外的字段。"
 
 	summaryPrompt = `你是会话压缩器。
 目标：在尽量不丢失关键信息前提下，压缩历史上下文。

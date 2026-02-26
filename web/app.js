@@ -42,6 +42,7 @@ const els = {
 const ACCOUNT_ID_STORAGE_KEY = 'gogent_account_id';
 const DEFAULT_LANGUAGE = 'zh-CN';
 const DEFAULT_REGION = 'cn-beijing';
+const INTERACTION_MESSAGE_PREFIX = '__interaction_request__:';
 
 function getOrCreateAccountId() {
   const existing = localStorage.getItem(ACCOUNT_ID_STORAGE_KEY);
@@ -140,6 +141,300 @@ function buildTokenUsageMarkdown(usage) {
 
 function appendTokenUsageMessage(usage) {
   appendMessage('system', buildTokenUsageMarkdown(usage), 'token-usage');
+}
+
+function normalizeGeneratedFileItems(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((item) => {
+      const filename = normalizeText(item?.filename, '');
+      const content = normalizeText(item?.content, '');
+      const language = normalizeText(item?.language, 'python');
+      if (!filename || !content) return null;
+      return { filename, content, language };
+    })
+    .filter(Boolean);
+}
+
+function buildGeneratedFilesMarkdown(payload) {
+  const items = normalizeGeneratedFileItems(payload?.items);
+  if (items.length === 0) {
+    return '';
+  }
+  const lines = ['### Generated Code Files'];
+  items.forEach((item, idx) => {
+    lines.push(`${idx + 1}. \`${item.filename}\``);
+    lines.push(item.content);
+  });
+  return lines.join('\n\n');
+}
+
+function appendGeneratedFilesMessage(payload) {
+  const markdown = normalizeText(payload?.markdown, buildGeneratedFilesMarkdown(payload));
+  if (!markdown) return;
+  appendMessage('system', markdown, 'generated-files');
+}
+
+function isGeneratedFilesMarkdown(text) {
+  return normalizeText(text, '').startsWith('### Generated Code Files');
+}
+
+function disableInteractionActions(container) {
+  if (!container) return;
+  const controls = container.querySelectorAll('button, input, textarea, select');
+  controls.forEach((control) => {
+    control.disabled = true;
+  });
+}
+
+function normalizeInteractionPayload(raw) {
+  const payload = raw && typeof raw === 'object' ? raw : {};
+  const fields = Array.isArray(payload.fields) ? payload.fields.filter((f) => f && typeof f === 'object') : [];
+  const actions = Array.isArray(payload.actions) ? payload.actions.filter((a) => a && typeof a === 'object') : [];
+  return {
+    interactionId: normalizeText(payload.interaction_id, ''),
+    kind: normalizeText(payload.kind, 'general'),
+    title: normalizeText(payload.title, '需要你的输入'),
+    description: normalizeText(payload.description, ''),
+    context: payload.context && typeof payload.context === 'object' ? payload.context : {},
+    fields,
+    actions,
+    submitLabel: normalizeText(payload.submit_label, '提交'),
+  };
+}
+
+function parsePersistedInteractionPayload(text) {
+  const raw = normalizeText(text, '');
+  if (!raw.startsWith(INTERACTION_MESSAGE_PREFIX)) {
+    return null;
+  }
+  const jsonText = raw.slice(INTERACTION_MESSAGE_PREFIX.length).trim();
+  if (!jsonText) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(jsonText);
+    if (!parsed || typeof parsed !== 'object') {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function buildInteractionMarkdown(payload) {
+  const lines = [`### ${payload.title}`];
+  if (payload.description) {
+    lines.push(payload.description);
+  }
+  const reason = normalizeText(payload?.context?.reason, '');
+  if (reason) {
+    lines.push(`- reason: ${reason}`);
+  }
+  const command = normalizeText(payload?.context?.command, '');
+  if (command) {
+    lines.push('- command:');
+    lines.push('```bash');
+    lines.push(command);
+    lines.push('```');
+  }
+  if (payload.fields.length > 0) {
+    lines.push('- 请填写表单后提交。');
+  }
+  return lines.join('\n');
+}
+
+function createInteractionField(field) {
+  const name = normalizeText(field?.name, '');
+  if (!name) return null;
+
+  const type = normalizeText(field?.type, 'text');
+  const labelText = normalizeText(field?.label, name);
+  const required = !!field?.required;
+  const placeholder = normalizeText(field?.placeholder, '');
+  const defaultValue = field?.default;
+
+  const wrapper = document.createElement('label');
+  wrapper.className = 'interaction-field';
+  wrapper.dataset.required = required ? '1' : '0';
+  wrapper.dataset.fieldType = type;
+  wrapper.dataset.fieldName = name;
+
+  const title = document.createElement('span');
+  title.className = 'interaction-label';
+  title.textContent = required ? `${labelText} *` : labelText;
+  wrapper.appendChild(title);
+
+  let control = null;
+  if (type === 'textarea') {
+    control = document.createElement('textarea');
+    control.rows = 3;
+  } else if (type === 'select') {
+    control = document.createElement('select');
+    const options = Array.isArray(field?.options) ? field.options : [];
+    options.forEach((opt) => {
+      const value = normalizeText(opt?.value, '');
+      const label = normalizeText(opt?.label, value || '-');
+      if (!value) return;
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = label;
+      control.appendChild(option);
+    });
+    if (required && !control.value) {
+      const option = document.createElement('option');
+      option.value = '';
+      option.textContent = '请选择';
+      option.selected = true;
+      control.insertBefore(option, control.firstChild);
+    }
+  } else if (type === 'checkbox') {
+    control = document.createElement('input');
+    control.type = 'checkbox';
+    control.checked = !!defaultValue;
+  } else {
+    control = document.createElement('input');
+    control.type = 'text';
+  }
+  control.name = name;
+  control.classList.add('interaction-input');
+  if (placeholder && type !== 'checkbox') {
+    control.placeholder = placeholder;
+  }
+  if (defaultValue != null && type !== 'checkbox') {
+    control.value = String(defaultValue);
+  }
+  wrapper.appendChild(control);
+  return wrapper;
+}
+
+function collectInteractionValues(form, payload) {
+  const values = {};
+  let firstError = '';
+
+  payload.fields.forEach((field) => {
+    const name = normalizeText(field?.name, '');
+    if (!name) return;
+    const control = form.elements.namedItem(name);
+    if (!control) return;
+
+    const type = normalizeText(field?.type, 'text');
+    let value = '';
+    if (type === 'checkbox') {
+      value = !!control.checked;
+    } else {
+      value = normalizeText(control.value, '');
+    }
+
+    const required = !!field?.required;
+    if (required) {
+      const invalid = (type === 'checkbox' && !value) || (type !== 'checkbox' && value === '');
+      if (invalid && !firstError) {
+        firstError = `${normalizeText(field?.label, name)} 为必填项`;
+      }
+    }
+    values[name] = value;
+  });
+
+  return { values, error: firstError };
+}
+
+function buildInteractionResponseMessage(payload, actionValue, values) {
+  if (payload.kind === 'consent') {
+    const decision = normalizeText(actionValue, normalizeText(values?.decision, 'deny'));
+    const comment = normalizeText(values?.comment, '');
+    const reason = normalizeText(payload?.context?.reason, '');
+    const command = normalizeText(payload?.context?.command, '');
+    const agreed = decision === 'approve' || decision === 'allow' || decision === 'yes';
+    let message = agreed ? '我同意授权继续该步骤。' : '我拒绝该授权请求，请改用不涉及用户信息的方案。';
+    if (reason) {
+      message += `\n原因：${reason}`;
+    }
+    if (command) {
+      message += `\n命令：\n\`\`\`bash\n${command}\n\`\`\``;
+    }
+    if (comment) {
+      message += `\n补充：${comment}`;
+    }
+    return message;
+  }
+
+  const body = {
+    interaction_id: payload.interactionId,
+    kind: payload.kind,
+    action: normalizeText(actionValue, ''),
+    values: values || {},
+  };
+  return `用户提交了交互表单结果：\n\`\`\`json\n${safeJSONStringify(body)}\n\`\`\``;
+}
+
+async function submitInteractionForm(payload, form, actionValue, errorNode, containerNode) {
+  const { values, error } = collectInteractionValues(form, payload);
+  if (error) {
+    errorNode.textContent = error;
+    return;
+  }
+  errorNode.textContent = '';
+  disableInteractionActions(containerNode);
+  const message = buildInteractionResponseMessage(payload, actionValue, values);
+  try {
+    await sendMessage(message);
+  } catch (err) {
+    appendDebug('interaction.error', err?.message || String(err));
+  }
+}
+
+function appendInteractionRequestMessage(rawPayload) {
+  const payload = normalizeInteractionPayload(rawPayload);
+  const extraClass = payload.kind === 'consent' ? 'consent-request interaction-request' : 'interaction-request';
+  const node = appendMessage('system', buildInteractionMarkdown(payload), extraClass);
+  const contentEl = node.querySelector('.content');
+  if (!contentEl) return;
+
+  const form = document.createElement('form');
+  form.className = 'interaction-form';
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    submitInteractionForm(payload, form, '', errorNode, form);
+  });
+
+  payload.fields.forEach((field) => {
+    const row = createInteractionField(field);
+    if (row) {
+      form.appendChild(row);
+    }
+  });
+
+  const errorNode = document.createElement('div');
+  errorNode.className = 'interaction-error';
+  form.appendChild(errorNode);
+
+  const actions = document.createElement('div');
+  actions.className = 'interaction-actions';
+
+  if (payload.actions.length > 0) {
+    payload.actions.forEach((action) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      const style = normalizeText(action?.style, '');
+      btn.className = style === 'primary' ? 'btn btn-primary' : 'btn';
+      btn.textContent = normalizeText(action?.label, '提交');
+      btn.addEventListener('click', () => {
+        submitInteractionForm(payload, form, normalizeText(action?.value, ''), errorNode, form);
+      });
+      actions.appendChild(btn);
+    });
+  }
+
+  const submitBtn = document.createElement('button');
+  submitBtn.type = 'submit';
+  submitBtn.className = 'btn';
+  submitBtn.textContent = payload.submitLabel;
+  actions.appendChild(submitBtn);
+
+  form.appendChild(actions);
+  contentEl.appendChild(form);
 }
 
 function roleLabel(role) {
@@ -835,7 +1130,12 @@ async function loadSessionDetail(id) {
     }
 
     if (text) {
-      appendMessage('system', text);
+      const persistedInteraction = parsePersistedInteractionPayload(text);
+      if (persistedInteraction) {
+        appendInteractionRequestMessage(persistedInteraction);
+        continue;
+      }
+      appendMessage('system', text, isGeneratedFilesMarkdown(text) ? 'generated-files' : '');
     }
   }
 
@@ -903,8 +1203,8 @@ async function ensureActiveSession() {
   return sess.id;
 }
 
-async function sendMessage() {
-  const message = els.messageInput.value.trim();
+async function sendMessage(forcedMessage = '') {
+  const message = normalizeText(forcedMessage, normalizeText(els.messageInput.value, ''));
   if (!message || state.streaming) return;
 
   await ensureActiveSession();
@@ -926,7 +1226,9 @@ async function sendMessage() {
   });
 
   appendMessage('user', message);
-  els.messageInput.value = '';
+  if (!forcedMessage) {
+    els.messageInput.value = '';
+  }
 
   const assistantNode = appendMessage('assistant', '');
   let streamText = '';
@@ -959,6 +1261,7 @@ async function sendMessage() {
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
   let usageEmitted = false;
+  let interactionEmitted = false;
 
   const consumeEvent = (ev) => {
     const { event, data } = parseSSEChunk(ev);
@@ -980,6 +1283,12 @@ async function sendMessage() {
         appendTokenUsageMessage(normalized);
         usageEmitted = true;
       }
+    } else if (event === 'interaction_request') {
+      appendInteractionRequestMessage(data || {});
+      refreshExecutionMessage('awaiting_user_input');
+      interactionEmitted = true;
+    } else if (event === 'generated_files') {
+      appendGeneratedFilesMessage(data || {});
     }
 
     if (event === 'token' && data && typeof data.content === 'string') {
@@ -992,7 +1301,9 @@ async function sendMessage() {
       const finalText = typeof data?.content === 'string' ? data.content : streamText;
       streamText = finalText || streamText;
       updateMessage(assistantNode, streamText || '(empty response)');
-      refreshExecutionMessage('done');
+      if (!interactionEmitted) {
+        refreshExecutionMessage('done');
+      }
       return;
     }
 

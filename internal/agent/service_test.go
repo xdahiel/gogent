@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -52,5 +53,70 @@ func TestNormalizeUserFacingAnswerNonJSON(t *testing.T) {
 	got := normalizeUserFacingAnswer(raw)
 	if got != raw {
 		t.Fatalf("non-json answer should stay unchanged: %s", got)
+	}
+}
+
+func TestParseUserReplyResultWithGeneratedPythonFile(t *testing.T) {
+	raw := "{\"reply\":\"write a code to deal with csv, code: $transform.py$\",\"transform.py\":\"```python\\nimport csv\\n```\"}"
+	result := parseUserReplyResult(raw, "")
+	if result.Reply == "" || !strings.Contains(result.Reply, "$transform.py$") {
+		t.Fatalf("unexpected reply: %q", result.Reply)
+	}
+	if len(result.Files) != 1 {
+		t.Fatalf("file count = %d, want 1", len(result.Files))
+	}
+	if result.Files[0].Filename != "transform.py" {
+		t.Fatalf("filename = %q", result.Files[0].Filename)
+	}
+	if !strings.Contains(result.Files[0].Content, "import csv") {
+		t.Fatalf("unexpected file content: %q", result.Files[0].Content)
+	}
+}
+
+func TestParseUserReplyResultRejectsInvalidFilename(t *testing.T) {
+	raw := `{"reply":"ok","../hack.py":"print(1)","safe.py":"print(2)"}`
+	result := parseUserReplyResult(raw, "")
+	if len(result.Files) != 1 {
+		t.Fatalf("file count = %d, want 1", len(result.Files))
+	}
+	if result.Files[0].Filename != "safe.py" {
+		t.Fatalf("unexpected file kept: %+v", result.Files[0])
+	}
+}
+
+func TestParseConsentRequiredError(t *testing.T) {
+	err := errors.New("consent_required: 账号/登录身份查询\ncommand: whoami")
+	got, ok := parseConsentRequiredError(err)
+	if !ok {
+		t.Fatalf("expected consent_required to be detected")
+	}
+	if got == nil || got.Reason == "" || got.Command != "whoami" {
+		t.Fatalf("unexpected parsed consent request: %+v", got)
+	}
+}
+
+func TestParseUserReplyResultWithInteraction(t *testing.T) {
+	raw := `{
+		"reply":"需要你的授权",
+		"interaction":{
+			"interaction_id":"consent_1",
+			"kind":"consent",
+			"title":"需要你的授权",
+			"description":"该步骤会查询用户信息",
+			"context":{"reason":"账号查询","command":"whoami"},
+			"fields":[{"name":"decision","label":"执行决策","type":"select","required":true,"options":[{"label":"允许","value":"approve"},{"label":"拒绝","value":"deny"}]}],
+			"actions":[{"label":"允许","value":"approve","style":"primary"},{"label":"拒绝","value":"deny","style":"secondary"}],
+			"submit_label":"提交"
+		}
+	}`
+	result := parseUserReplyResult(raw, "")
+	if result.Interaction == nil {
+		t.Fatalf("expected interaction in result")
+	}
+	if result.Interaction.Kind != "consent" {
+		t.Fatalf("unexpected interaction kind: %q", result.Interaction.Kind)
+	}
+	if len(result.Interaction.Fields) == 0 || len(result.Interaction.Actions) == 0 {
+		t.Fatalf("interaction fields/actions should not be empty: %+v", result.Interaction)
 	}
 }

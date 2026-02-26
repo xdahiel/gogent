@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -27,6 +28,8 @@ type Service struct {
 	tools    *tools.Registry
 	skills   *skills.Registry
 }
+
+const interactionMessagePrefix = "__interaction_request__:"
 
 type usageStats struct {
 	PromptTokens     int
@@ -187,13 +190,11 @@ func (s *Service) handleDirect(
 		schema.SystemMessage("直接回答用户问题。不要调用工具。"),
 		schema.SystemMessage(userReplyJSONPrompt),
 	}, cloneMessages(conversation)...)
-	final, err := s.generateUserReplyJSON(ctx, m, msgs, modelName, sink, usage)
+	replyResult, err := s.generateUserReplyJSON(ctx, m, msgs, modelName, sink, usage)
 	if err != nil {
 		return err
 	}
-	s.sessions.AppendMessages(sessionID, schema.AssistantMessage(final, nil))
-	_ = sink.Send("final", map[string]any{"content": final})
-	return nil
+	return s.persistAndEmitAssistantReply(sessionID, replyResult, sink)
 }
 
 func (s *Service) handleReAct(
@@ -210,19 +211,18 @@ func (s *Service) handleReAct(
 		return err
 	}
 	if len(plan.Todos) == 0 {
-		assistantReply, err := s.buildNoToolFallbackReply(
+		replyResult, err := s.buildNoToolFallbackReply(
 			ctx, m, modelName, conversation, req.Message, plan.FallbackReason, plan.FallbackAnswer, nil, sink, usage,
 		)
 		if err != nil {
 			return err
 		}
-		s.sessions.AppendMessages(req.SessionID, schema.AssistantMessage(assistantReply, nil))
-		_ = sink.Send("final", map[string]any{"content": assistantReply})
-		return nil
+		return s.persistAndEmitAssistantReply(req.SessionID, replyResult, sink)
 	}
 
 	execLogs := make([]string, 0, 32)
 	assistantReply := ""
+	generatedFiles := []generatedFile{}
 	for round := 1; round <= s.cfg.MaxReactRounds; round++ {
 		if err := sink.Send("plan", map[string]any{"round": round, "todos": plan.Todos}); err != nil {
 			return err
@@ -244,6 +244,15 @@ func (s *Service) handleReAct(
 			start := time.Now()
 			result, runErr := s.tools.Execute(ctx, td.ToolName, td.Args)
 			if runErr != nil {
+				if td.ToolName == "bash.exec" {
+					if consentReq, ok := parseConsentRequiredError(runErr); ok {
+						replyResult, reqErr := s.requestConsentInteraction(ctx, m, modelName, req.Message, td, consentReq, usage)
+						if reqErr != nil {
+							return reqErr
+						}
+						return s.persistAndEmitAssistantReply(req.SessionID, replyResult, sink)
+					}
+				}
 				result = "ERROR: " + runErr.Error()
 			}
 			costMs := time.Since(start).Milliseconds()
@@ -294,12 +303,14 @@ func (s *Service) handleReAct(
 
 		if replanned {
 			if len(plan.Todos) == 0 {
-				assistantReply, err = s.buildNoToolFallbackReply(
+				replyResult, bErr := s.buildNoToolFallbackReply(
 					ctx, m, modelName, conversation, req.Message, plan.FallbackReason, plan.FallbackAnswer, execLogs, sink, usage,
 				)
-				if err != nil {
-					return err
+				if bErr != nil {
+					return bErr
 				}
+				assistantReply = replyResult.Reply
+				generatedFiles = replyResult.Files
 				goto FINAL
 			}
 			continue
@@ -311,12 +322,14 @@ func (s *Service) handleReAct(
 			return rErr
 		}
 		if len(nextPlan.Todos) == 0 {
-			assistantReply, err = s.buildNoToolFallbackReply(
+			replyResult, bErr := s.buildNoToolFallbackReply(
 				ctx, m, modelName, conversation, req.Message, nextPlan.FallbackReason, nextPlan.FallbackAnswer, execLogs, sink, usage,
 			)
-			if err != nil {
-				return err
+			if bErr != nil {
+				return bErr
 			}
+			assistantReply = replyResult.Reply
+			generatedFiles = replyResult.Files
 			break
 		}
 		plan = nextPlan
@@ -329,19 +342,17 @@ FINAL:
 			schema.SystemMessage(userReplyJSONPrompt),
 			schema.UserMessage("用户目标："+req.Message+"\n\n执行日志：\n"+strings.Join(execLogs, "\n")),
 		)
-		answer, err := s.generateUserReplyJSON(ctx, m, finalMsgs, modelName, sink, usage)
+		replyResult, err := s.generateUserReplyJSON(ctx, m, finalMsgs, modelName, sink, usage)
 		if err != nil {
 			return err
 		}
-		assistantReply = answer
+		assistantReply = replyResult.Reply
+		generatedFiles = replyResult.Files
 	}
-	assistantReply = normalizeUserFacingAnswer(assistantReply)
-
-	s.sessions.AppendMessages(req.SessionID, schema.AssistantMessage(assistantReply, nil))
-	if err := sink.Send("final", map[string]any{"content": assistantReply}); err != nil {
-		return err
-	}
-	return nil
+	return s.persistAndEmitAssistantReply(req.SessionID, &userReplyResult{
+		Reply: assistantReply,
+		Files: generatedFiles,
+	}, sink)
 }
 
 func (s *Service) classifyIntent(
@@ -455,7 +466,7 @@ func (s *Service) buildNoToolFallbackReply(
 	execLogs []string,
 	sink EventSink,
 	usage *usageStats,
-) (string, error) {
+) (*userReplyResult, error) {
 	if direct := strings.TrimSpace(fallbackAnswer); direct != "" {
 		if sink != nil {
 			_ = sink.Send("no_tool_fallback", map[string]any{
@@ -464,7 +475,7 @@ func (s *Service) buildNoToolFallbackReply(
 				"exec_log": len(execLogs),
 			})
 		}
-		return normalizeUserFacingAnswer(direct), nil
+		return &userReplyResult{Reply: normalizeUserFacingAnswer(direct)}, nil
 	}
 
 	if sink != nil {
@@ -494,6 +505,53 @@ func (s *Service) buildNoToolFallbackReply(
 		schema.UserMessage(mustJSON(payload)),
 	)
 	return s.generateUserReplyJSON(ctx, m, msgs, modelName, sink, usage)
+}
+
+func (s *Service) requestConsentInteraction(
+	ctx context.Context,
+	m model.ToolCallingChatModel,
+	modelName string,
+	userGoal string,
+	todo todoItem,
+	consentReq *consentRequestInfo,
+	usage *usageStats,
+) (*userReplyResult, error) {
+	payload := map[string]any{
+		"user_goal": userGoal,
+		"todo":      todo,
+		"reason":    "",
+		"command":   "",
+	}
+	if consentReq != nil {
+		payload["reason"] = strings.TrimSpace(consentReq.Reason)
+		payload["command"] = strings.TrimSpace(consentReq.Command)
+	}
+
+	msgs := []*schema.Message{
+		schema.SystemMessage(baseSystemPrompt),
+		schema.SystemMessage(s.catalogPrompt()),
+		schema.SystemMessage(consentInteractionPrompt),
+		schema.UserMessage(mustJSON(payload)),
+	}
+
+	out := &interactionReply{}
+	raw, err := s.generateJSON(ctx, m, msgs, modelName, "interaction_reply", interactionReplySchema(), out, usage)
+	if err != nil {
+		return nil, fmt.Errorf("decode interaction reply json: %w raw=%s", err, raw)
+	}
+
+	reply := normalizeUserFacingAnswer(out.Reply)
+	if reply == "" {
+		reply = "该步骤需要你的授权，请填写表单后继续。"
+	}
+	interaction := normalizeInteractionRequest(&out.Interaction)
+	if interaction == nil {
+		return nil, errors.New("interaction payload is empty")
+	}
+	return &userReplyResult{
+		Reply:       reply,
+		Interaction: interaction,
+	}, nil
 }
 
 func (s *Service) ensureContextBudget(ctx context.Context, sessionID, modelName string, sink EventSink, usage *usageStats) error {
@@ -549,25 +607,72 @@ func (s *Service) generateUserReplyJSON(
 	modelName string,
 	sink EventSink,
 	usage *usageStats,
-) (string, error) {
+) (*userReplyResult, error) {
 	out := &userReply{}
 	raw, err := s.generateJSON(ctx, m, messages, modelName, "user_reply", userReplySchema(), out, usage)
 	if err != nil {
-		return "", fmt.Errorf("decode user reply json: %w raw=%s", err, raw)
+		return nil, fmt.Errorf("decode user reply json: %w raw=%s", err, raw)
 	}
-	reply := normalizeUserFacingAnswer(out.Reply)
-	if reply == "" {
-		reply = normalizeUserFacingAnswer(raw)
+	result := parseUserReplyResult(raw, out.Reply)
+	if result.Reply == "" {
+		result.Reply = normalizeUserFacingAnswer(raw)
 	}
-	if reply == "" {
-		return "", errors.New("empty user reply")
+	if result.Reply == "" {
+		return nil, errors.New("empty user reply")
 	}
 	if sink != nil {
-		if err := sink.Send("token", map[string]any{"content": reply}); err != nil {
-			return "", err
+		if err := sink.Send("token", map[string]any{"content": result.Reply}); err != nil {
+			return nil, err
 		}
 	}
-	return reply, nil
+	return result, nil
+}
+
+func (s *Service) persistAndEmitAssistantReply(sessionID string, result *userReplyResult, sink EventSink) error {
+	if result == nil {
+		return errors.New("empty user reply")
+	}
+	reply := normalizeUserFacingAnswer(result.Reply)
+	if reply == "" {
+		return errors.New("empty user reply")
+	}
+
+	files := normalizeGeneratedFiles(result.Files)
+	interaction := normalizeInteractionRequest(result.Interaction)
+	msgs := []*schema.Message{schema.AssistantMessage(reply, nil)}
+	var filesMarkdown string
+	if len(files) > 0 {
+		filesMarkdown = buildGeneratedFilesMarkdown(files)
+		if strings.TrimSpace(filesMarkdown) != "" {
+			msgs = append(msgs, schema.SystemMessage(filesMarkdown))
+		}
+	}
+	if interaction != nil {
+		if raw, ok := marshalInteractionMessage(interaction); ok {
+			msgs = append(msgs, schema.SystemMessage(raw))
+		}
+	}
+	s.sessions.AppendMessages(sessionID, msgs...)
+
+	if sink != nil {
+		if err := sink.Send("final", map[string]any{"content": reply}); err != nil {
+			return err
+		}
+		if len(files) > 0 {
+			if err := sink.Send("generated_files", map[string]any{
+				"items":    files,
+				"markdown": filesMarkdown,
+			}); err != nil {
+				return err
+			}
+		}
+		if interaction != nil {
+			if err := sink.Send("interaction_request", interaction); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Service) generateJSON(
@@ -746,6 +851,294 @@ func cloneMessages(in []*schema.Message) []*schema.Message {
 	return out
 }
 
+var generatedPythonFilenamePattern = regexp.MustCompile(`^[A-Za-z0-9._/-]+\.py$`)
+
+func parseUserReplyResult(raw string, fallbackReply string) *userReplyResult {
+	result := &userReplyResult{
+		Reply:       normalizeUserFacingAnswer(fallbackReply),
+		Files:       nil,
+		Interaction: nil,
+	}
+
+	obj := map[string]any{}
+	if err := decodeLooseJSON(raw, &obj); err != nil {
+		if result.Reply == "" {
+			result.Reply = normalizeUserFacingAnswer(raw)
+		}
+		return result
+	}
+
+	if replyRaw, ok := obj["reply"]; ok {
+		if text := scalarToText(replyRaw); text != "" {
+			result.Reply = text
+		}
+	}
+	result.Files = extractGeneratedFiles(obj)
+	if interactionRaw, ok := obj["interaction"]; ok {
+		result.Interaction = parseInteractionRequest(interactionRaw)
+	}
+	if result.Reply == "" {
+		result.Reply = normalizeUserFacingAnswer(raw)
+	}
+	return result
+}
+
+func parseInteractionRequest(v any) *interactionRequest {
+	obj, ok := v.(map[string]any)
+	if !ok || len(obj) == 0 {
+		return nil
+	}
+	req := &interactionRequest{
+		InteractionID: normalizeTextAny(obj["interaction_id"]),
+		Kind:          normalizeTextAny(obj["kind"]),
+		Title:         normalizeTextAny(obj["title"]),
+		Description:   normalizeTextAny(obj["description"]),
+		SubmitLabel:   normalizeTextAny(obj["submit_label"]),
+		Context:       map[string]any{},
+		Fields:        nil,
+		Actions:       nil,
+	}
+	if ctxRaw, ok := obj["context"].(map[string]any); ok {
+		req.Context = ctxRaw
+	}
+	if fields, ok := obj["fields"].([]any); ok {
+		for _, f := range fields {
+			fm, ok := f.(map[string]any)
+			if !ok {
+				continue
+			}
+			item := interactionField{
+				Name:        normalizeTextAny(fm["name"]),
+				Label:       normalizeTextAny(fm["label"]),
+				Type:        normalizeTextAny(fm["type"]),
+				Required:    normalizeBoolAny(fm["required"]),
+				Placeholder: normalizeTextAny(fm["placeholder"]),
+				Default:     fm["default"],
+			}
+			if opts, ok := fm["options"].([]any); ok {
+				for _, opt := range opts {
+					om, ok := opt.(map[string]any)
+					if !ok {
+						continue
+					}
+					item.Options = append(item.Options, interactionFieldOption{
+						Label: normalizeTextAny(om["label"]),
+						Value: normalizeTextAny(om["value"]),
+					})
+				}
+			}
+			req.Fields = append(req.Fields, item)
+		}
+	}
+	if actions, ok := obj["actions"].([]any); ok {
+		for _, a := range actions {
+			am, ok := a.(map[string]any)
+			if !ok {
+				continue
+			}
+			req.Actions = append(req.Actions, interactionAction{
+				Label: normalizeTextAny(am["label"]),
+				Value: normalizeTextAny(am["value"]),
+				Style: normalizeTextAny(am["style"]),
+			})
+		}
+	}
+	return normalizeInteractionRequest(req)
+}
+
+func normalizeInteractionRequest(in *interactionRequest) *interactionRequest {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	out.InteractionID = strings.TrimSpace(out.InteractionID)
+	out.Kind = strings.TrimSpace(out.Kind)
+	out.Title = strings.TrimSpace(out.Title)
+	out.Description = strings.TrimSpace(out.Description)
+	out.SubmitLabel = strings.TrimSpace(out.SubmitLabel)
+	if out.Context == nil {
+		out.Context = map[string]any{}
+	}
+	if out.InteractionID == "" {
+		out.InteractionID = fmt.Sprintf("interaction_%d", time.Now().UnixNano())
+	}
+	if out.Kind == "" {
+		out.Kind = "general"
+	}
+	if out.Title == "" {
+		out.Title = "需要你的输入"
+	}
+	if out.SubmitLabel == "" {
+		out.SubmitLabel = "提交"
+	}
+	validFields := make([]interactionField, 0, len(out.Fields))
+	for _, f := range out.Fields {
+		name := strings.TrimSpace(f.Name)
+		label := strings.TrimSpace(f.Label)
+		ftype := strings.TrimSpace(f.Type)
+		if name == "" || label == "" {
+			continue
+		}
+		switch ftype {
+		case "text", "textarea", "select", "checkbox":
+		default:
+			ftype = "text"
+		}
+		item := interactionField{
+			Name:        name,
+			Label:       label,
+			Type:        ftype,
+			Required:    f.Required,
+			Placeholder: strings.TrimSpace(f.Placeholder),
+			Default:     f.Default,
+			Options:     nil,
+		}
+		for _, opt := range f.Options {
+			oval := strings.TrimSpace(opt.Value)
+			olab := strings.TrimSpace(opt.Label)
+			if oval == "" || olab == "" {
+				continue
+			}
+			item.Options = append(item.Options, interactionFieldOption{
+				Label: olab,
+				Value: oval,
+			})
+		}
+		validFields = append(validFields, item)
+	}
+	out.Fields = validFields
+
+	validActions := make([]interactionAction, 0, len(out.Actions))
+	for _, a := range out.Actions {
+		label := strings.TrimSpace(a.Label)
+		value := strings.TrimSpace(a.Value)
+		if label == "" || value == "" {
+			continue
+		}
+		style := strings.TrimSpace(a.Style)
+		if style != "primary" && style != "secondary" {
+			style = "secondary"
+		}
+		validActions = append(validActions, interactionAction{
+			Label: label,
+			Value: value,
+			Style: style,
+		})
+	}
+	out.Actions = validActions
+	return &out
+}
+
+func marshalInteractionMessage(interaction *interactionRequest) (string, bool) {
+	normalized := normalizeInteractionRequest(interaction)
+	if normalized == nil {
+		return "", false
+	}
+	raw, err := json.Marshal(normalized)
+	if err != nil {
+		return "", false
+	}
+	return interactionMessagePrefix + string(raw), true
+}
+
+func extractGeneratedFiles(obj map[string]any) []generatedFile {
+	if len(obj) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(obj))
+	for k := range obj {
+		if strings.EqualFold(k, "reply") {
+			continue
+		}
+		if !isGeneratedPythonFilename(k) {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if len(keys) == 0 {
+		return nil
+	}
+
+	files := make([]generatedFile, 0, len(keys))
+	for _, k := range keys {
+		raw := obj[k]
+		text := scalarToText(raw)
+		if text == "" {
+			if v, ok := raw.(string); ok {
+				text = strings.TrimSpace(v)
+			}
+		}
+		if text == "" {
+			continue
+		}
+		files = append(files, generatedFile{
+			Filename: k,
+			Content:  normalizeGeneratedFileContent(text),
+			Language: "python",
+		})
+	}
+	return files
+}
+
+func isGeneratedPythonFilename(name string) bool {
+	filename := strings.TrimSpace(name)
+	if filename == "" || strings.Contains(filename, "..") {
+		return false
+	}
+	return generatedPythonFilenamePattern.MatchString(filename)
+}
+
+func normalizeGeneratedFileContent(text string) string {
+	body := strings.TrimSpace(text)
+	if body == "" {
+		return ""
+	}
+	if strings.HasPrefix(body, "```") {
+		return body
+	}
+	return "```python\n" + body + "\n```"
+}
+
+func normalizeGeneratedFiles(in []generatedFile) []generatedFile {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]generatedFile, 0, len(in))
+	for _, file := range in {
+		name := strings.TrimSpace(file.Filename)
+		if !isGeneratedPythonFilename(name) {
+			continue
+		}
+		content := normalizeGeneratedFileContent(file.Content)
+		if content == "" {
+			continue
+		}
+		lang := strings.TrimSpace(file.Language)
+		if lang == "" {
+			lang = "python"
+		}
+		out = append(out, generatedFile{
+			Filename: name,
+			Content:  content,
+			Language: lang,
+		})
+	}
+	return out
+}
+
+func buildGeneratedFilesMarkdown(files []generatedFile) string {
+	if len(files) == 0 {
+		return ""
+	}
+	lines := []string{"### Generated Code Files"}
+	for idx, file := range files {
+		lines = append(lines, fmt.Sprintf("%d. `%s`", idx+1, file.Filename))
+		lines = append(lines, file.Content)
+	}
+	return strings.Join(lines, "\n\n")
+}
+
 var preferredAnswerKeys = []string{
 	"reply",
 	"final_answer",
@@ -881,6 +1274,27 @@ func scalarToText(v any) string {
 	}
 }
 
+func normalizeTextAny(v any) string {
+	if v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return strings.TrimSpace(s)
+	}
+	return strings.TrimSpace(fmt.Sprintf("%v", v))
+}
+
+func normalizeBoolAny(v any) bool {
+	switch t := v.(type) {
+	case bool:
+		return t
+	case string:
+		return strings.EqualFold(strings.TrimSpace(t), "true")
+	default:
+		return false
+	}
+}
+
 func compactJSON(v any) string {
 	b, err := json.Marshal(v)
 	if err != nil {
@@ -973,4 +1387,41 @@ func errString(err error) string {
 		return ""
 	}
 	return err.Error()
+}
+
+type consentRequestInfo struct {
+	Reason  string
+	Command string
+}
+
+func parseConsentRequiredError(err error) (*consentRequestInfo, bool) {
+	if err == nil {
+		return nil, false
+	}
+	text := strings.TrimSpace(err.Error())
+	if text == "" || !strings.Contains(text, "consent_required:") {
+		return nil, false
+	}
+
+	afterPrefix := text
+	if idx := strings.Index(afterPrefix, "consent_required:"); idx >= 0 {
+		afterPrefix = strings.TrimSpace(afterPrefix[idx+len("consent_required:"):])
+	}
+
+	reason := ""
+	command := ""
+	if idx := strings.Index(afterPrefix, "\ncommand:"); idx >= 0 {
+		reason = strings.TrimSpace(afterPrefix[:idx])
+		command = strings.TrimSpace(afterPrefix[idx+len("\ncommand:"):])
+	} else if idx := strings.Index(afterPrefix, "command:"); idx >= 0 {
+		reason = strings.TrimSpace(afterPrefix[:idx])
+		command = strings.TrimSpace(afterPrefix[idx+len("command:"):])
+	} else {
+		reason = strings.TrimSpace(afterPrefix)
+	}
+
+	if reason == "" {
+		reason = "命令涉及用户信息查询，需要用户授权。"
+	}
+	return &consentRequestInfo{Reason: reason, Command: command}, true
 }

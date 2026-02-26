@@ -115,8 +115,10 @@ SSE 事件包括：
 - `tool_start`
 - `tool_result`
 - `step_check`
+- `interaction_request`
 - `context_summary`
 - `token`
+- `generated_files`
 - `final`
 - `error`
 - `done`
